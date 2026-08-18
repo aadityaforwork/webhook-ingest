@@ -2,12 +2,14 @@ package ingest_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/convin/webhook-ingest/internal/ingest"
 	"github.com/convin/webhook-ingest/internal/store"
 	"github.com/convin/webhook-ingest/internal/testutil"
 )
@@ -119,5 +121,80 @@ func TestRecordingIsMarkedProcessed(t *testing.T) {
 
 	if !recordingProcessed(t, st, callID, 3*time.Second) {
 		t.Fatal("recording_processed is still false 3s after a successful ingest")
+	}
+}
+
+// A deploy sends SIGTERM while recordings are still being processed. Draining
+// that work is the service's job, so Shutdown must not return until it is done.
+func TestShutdownDrainsInFlightRecordings(t *testing.T) {
+	svc, st := testutil.NewService(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	const deliveries = 5
+	for i := 0; i < deliveries; i++ {
+		evt := ingest.Event{
+			EventID:      fmt.Sprintf("%s_%d", eventID, i),
+			CallID:       fmt.Sprintf("%s_%d", callID, i),
+			AccountID:    accountID,
+			Status:       "completed",
+			DurationSec:  10,
+			RecordingURL: fmt.Sprintf("https://recordings.example.com/%d.wav", i),
+			OccurredAt:   time.Now().UTC(),
+		}
+		if err := svc.Ingest(ctx, evt); err != nil {
+			t.Fatalf("Ingest %d: %v", i, err)
+		}
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := svc.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	for i := 0; i < deliveries; i++ {
+		id := fmt.Sprintf("%s_%d", callID, i)
+		var processed bool
+		row := st.Pool().QueryRow(ctx,
+			`SELECT recording_processed FROM calls WHERE call_id = $1`, id)
+		if err := row.Scan(&processed); err != nil {
+			t.Fatalf("scan %s: %v", id, err)
+		}
+		if !processed {
+			t.Fatalf("%s: recording work was dropped by shutdown", id)
+		}
+	}
+}
+
+// Once the drain has started, a late delivery must be refused rather than
+// silently dropped, so the provider retries it against the next process.
+func TestIngestAfterShutdownIsRefused(t *testing.T) {
+	svc, st := testutil.NewService(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	if err := svc.Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+
+	err := svc.Ingest(ctx, ingest.Event{
+		EventID:     eventID,
+		CallID:      callID,
+		AccountID:   accountID,
+		Status:      "completed",
+		DurationSec: 10,
+		OccurredAt:  time.Now().UTC(),
+	})
+	if !errors.Is(err, ingest.ErrShuttingDown) {
+		t.Fatalf("got %v, want ErrShuttingDown", err)
+	}
+
+	exists, err := st.EventExists(ctx, eventID)
+	if err != nil {
+		t.Fatalf("EventExists: %v", err)
+	}
+	if exists {
+		t.Fatal("a refused delivery must not have been stored")
 	}
 }
