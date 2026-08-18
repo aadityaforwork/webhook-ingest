@@ -101,3 +101,26 @@ func TestCacheRecordConcurrentAccounts(t *testing.T) {
 		}
 	}
 }
+
+func TestCacheSeedReplacesContents(t *testing.T) {
+	c := stats.NewCache()
+	c.Record("acc_stale", 99)
+
+	c.Seed(map[string]stats.AccountStats{
+		"acc_1": {CallCount: 4, TotalDurationSec: 120},
+		"acc_2": {CallCount: 1, TotalDurationSec: 7},
+	})
+
+	if got := c.Get("acc_1"); got.CallCount != 4 || got.TotalDurationSec != 120 {
+		t.Errorf("acc_1: got %+v, want CallCount=4 TotalDurationSec=120", got)
+	}
+	if got := c.Get("acc_stale"); got.CallCount != 0 {
+		t.Errorf("acc_stale: got %+v, want the seeded state to replace it", got)
+	}
+
+	// Seeded accounts must still accumulate on top of the loaded totals.
+	c.Record("acc_2", 3)
+	if got := c.Get("acc_2"); got.CallCount != 2 || got.TotalDurationSec != 10 {
+		t.Errorf("acc_2: got %+v, want CallCount=2 TotalDurationSec=10", got)
+	}
+}

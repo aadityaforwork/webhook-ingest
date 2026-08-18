@@ -330,3 +330,40 @@ func TestSequentialRedeliveriesCountOnce(t *testing.T) {
 		t.Errorf("stats endpoint: got CallCount=%d, want 1", cached.CallCount)
 	}
 }
+
+// The stats endpoint reads process memory, which starts empty. A restarted
+// process has to load the durable aggregates or it reports zeros for every
+// account that has not called since the deploy.
+func TestStatsAreWarmedAfterRestart(t *testing.T) {
+	svc, st := testutil.NewService(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	const durationSec = 143
+	if err := svc.Ingest(ctx, ingest.Event{
+		EventID:     eventID,
+		CallID:      callID,
+		AccountID:   accountID,
+		Status:      "completed",
+		DurationSec: durationSec,
+		OccurredAt:  time.Date(2026, 8, 13, 9, 12, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatalf("Ingest: %v", err)
+	}
+
+	// A second service over the same database stands in for the next process.
+	restarted, _ := testutil.NewService(t)
+
+	if got := restarted.Stats(accountID); got.CallCount != 0 {
+		t.Fatalf("a fresh service should start with an empty cache, got %+v", got)
+	}
+	if err := restarted.WarmStats(ctx); err != nil {
+		t.Fatalf("WarmStats: %v", err)
+	}
+
+	got := restarted.Stats(accountID)
+	if got.CallCount != 1 || got.TotalDurationSec != durationSec {
+		t.Fatalf("after warming: got %+v, want CallCount=1 TotalDurationSec=%d",
+			got, durationSec)
+	}
+}
