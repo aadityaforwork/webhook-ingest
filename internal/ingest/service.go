@@ -16,6 +16,9 @@ import (
 // recordingWork stands in for downloading and transcoding a recording.
 const recordingWork = 50 * time.Millisecond
 
+// recordingTimeout bounds one detached recording job.
+const recordingTimeout = 30 * time.Second
+
 // Service ingests webhook deliveries.
 type Service struct {
 	store *store.Store
@@ -74,14 +77,27 @@ func (s *Service) Ingest(ctx context.Context, evt Event) error {
 
 	// Recordings are slow to fetch, so that part does not block the provider.
 	if rec.RecordingURL != "" {
-		go func() {
-			if err := s.processRecording(ctx, rec); err != nil {
-				// TODO: handle
-			}
-		}()
+		s.startRecordingWork(ctx, rec)
 	}
 
 	return nil
+}
+
+// startRecordingWork runs processRecording outside the request's lifetime.
+//
+// The job keeps the request context's values but not its cancellation: the
+// server cancels r.Context() as soon as the handler returns, which would kill
+// the work we just detached. It gets its own deadline instead.
+func (s *Service) startRecordingWork(ctx context.Context, rec store.Event) {
+	workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), recordingTimeout)
+
+	go func() {
+		defer cancel()
+		if err := s.processRecording(workCtx, rec); err != nil {
+			s.log.Error("process recording",
+				"event_id", rec.EventID, "call_id", rec.CallID, "err", err)
+		}
+	}()
 }
 
 // processRecording downloads and transcodes the call recording, then marks
