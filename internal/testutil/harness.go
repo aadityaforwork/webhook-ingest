@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/convin/webhook-ingest/internal/config"
 	"github.com/convin/webhook-ingest/internal/httpapi"
 	"github.com/convin/webhook-ingest/internal/ingest"
@@ -89,4 +91,26 @@ func NewServer(t *testing.T) (*httptest.Server, *store.Store) {
 // DiscardLogger returns a logger that throws its output away.
 func DiscardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// WarmPool opens n pooled connections and hands them straight back.
+//
+// A cold pgxpool creates connections one at a time, so concurrent callers end
+// up queued behind connection setup rather than racing each other. Tests that
+// need genuine concurrency have to pay that cost up front.
+func WarmPool(t *testing.T, s *store.Store, n int) {
+	t.Helper()
+	ctx := context.Background()
+
+	conns := make([]*pgxpool.Conn, 0, n)
+	for i := 0; i < n; i++ {
+		c, err := s.Pool().Acquire(ctx)
+		if err != nil {
+			t.Fatalf("acquire connection %d of %d: %v", i+1, n, err)
+		}
+		conns = append(conns, c)
+	}
+	for _, c := range conns {
+		c.Release()
+	}
 }

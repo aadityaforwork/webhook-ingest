@@ -2,10 +2,12 @@ package ingest_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -196,5 +198,135 @@ func TestIngestAfterShutdownIsRefused(t *testing.T) {
 	}
 	if exists {
 		t.Fatal("a refused delivery must not have been stored")
+	}
+}
+
+// accountStatsBody is the decoded GET /accounts/{id}/stats response.
+type accountStatsBody struct {
+	AccountID        string `json:"account_id"`
+	CallCount        int64  `json:"call_count"`
+	TotalDurationSec int64  `json:"total_duration_sec"`
+}
+
+func getAccountStats(t *testing.T, baseURL, accountID string) accountStatsBody {
+	t.Helper()
+
+	resp, err := http.Get(baseURL + "/accounts/" + accountID + "/stats")
+	if err != nil {
+		t.Fatalf("get stats: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	var got accountStatsBody
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode stats: %v", err)
+	}
+	return got
+}
+
+// The provider delivers at least once and retries on its own schedule, so the
+// same event_id can be in flight several times at once. Exactly one of those
+// deliveries may count.
+//
+// This drives the service directly rather than over HTTP: connection setup
+// jitter is milliseconds and the window being tested is microseconds, so an
+// HTTP fan-out hides the race instead of exposing it.
+func TestConcurrentRedeliveriesCountOnce(t *testing.T) {
+	svc, st := testutil.NewService(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	const (
+		deliveries  = 16
+		durationSec = 143
+	)
+	evt := ingest.Event{
+		EventID:     eventID,
+		CallID:      callID,
+		AccountID:   accountID,
+		Status:      "completed",
+		DurationSec: durationSec,
+		OccurredAt:  time.Date(2026, 8, 13, 9, 12, 0, 0, time.UTC),
+	}
+
+	testutil.WarmPool(t, st, deliveries)
+
+	errs := make([]error, deliveries)
+
+	var start sync.WaitGroup
+	var done sync.WaitGroup
+	start.Add(1)
+	for i := 0; i < deliveries; i++ {
+		done.Add(1)
+		go func(i int) {
+			defer done.Done()
+			start.Wait()
+			errs[i] = svc.Ingest(ctx, evt)
+		}(i)
+	}
+	start.Done()
+	done.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("delivery %d: %v", i, err)
+		}
+	}
+
+	var storedEvents, storedCalls int
+	if err := st.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM events WHERE event_id = $1`, eventID).Scan(&storedEvents); err != nil {
+		t.Fatalf("count events: %v", err)
+	}
+	if err := st.Pool().QueryRow(ctx,
+		`SELECT count(*) FROM calls WHERE call_id = $1`, callID).Scan(&storedCalls); err != nil {
+		t.Fatalf("count calls: %v", err)
+	}
+	if storedEvents != 1 {
+		t.Errorf("stored %d copies of the event, want 1", storedEvents)
+	}
+	if storedCalls != 1 {
+		t.Errorf("stored %d call records, want 1", storedCalls)
+	}
+
+	durable, err := st.AccountStats(ctx, accountID)
+	if err != nil {
+		t.Fatalf("AccountStats: %v", err)
+	}
+	if durable.CallCount != 1 || durable.TotalDurationSec != durationSec {
+		t.Errorf("account_stats row: got %+v, want CallCount=1 TotalDurationSec=%d",
+			durable, durationSec)
+	}
+
+	if cached := svc.Stats(accountID); cached.CallCount != 1 || cached.TotalDurationSec != durationSec {
+		t.Errorf("in-memory stats: got %+v, want CallCount=1 TotalDurationSec=%d",
+			cached, durationSec)
+	}
+}
+
+// Sequential redeliveries are the common case, and a regression here would be
+// invisible in the event count alone.
+func TestSequentialRedeliveriesCountOnce(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+
+	body := eventJSON(eventID, callID, accountID)
+	for i := 0; i < 3; i++ {
+		if resp := post(t, srv.URL+"/webhooks/calls", body); resp.StatusCode != http.StatusOK {
+			t.Fatalf("delivery %d: got %d, want 200", i, resp.StatusCode)
+		}
+	}
+
+	durable, err := st.AccountStats(ctx, accountID)
+	if err != nil {
+		t.Fatalf("AccountStats: %v", err)
+	}
+	if durable.CallCount != 1 || durable.TotalDurationSec != 143 {
+		t.Errorf("account_stats row: got %+v, want CallCount=1 TotalDurationSec=143", durable)
+	}
+
+	if cached := getAccountStats(t, srv.URL, accountID); cached.CallCount != 1 {
+		t.Errorf("stats endpoint: got CallCount=%d, want 1", cached.CallCount)
 	}
 }
