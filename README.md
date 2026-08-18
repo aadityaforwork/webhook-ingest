@@ -42,8 +42,20 @@ Nobody has had time to look into it. That's your job.
 ```bash
 docker compose up -d --build   # Postgres, Redis, and the service
 curl localhost:8080/healthz    # -> ok
-go test ./...                  # the visible test suite
+go test ./...                  # the test suite
+make test-race                 # the same suite with -race, inside a container
 ```
+
+`make test-race` exists because the first defect fixed here was a data race and
+the detector needs cgo and a C compiler, which not every host has. It runs
+`golang:1.25` on the compose network, so it needs the stack up but no local Go.
+
+If you already have a volume from before this branch, run `make reset`:
+`002_unique_event_id.sql` is an initdb script and only applies to an empty
+volume, and the deduplication guarantee depends on the unique index it creates.
+
+See [SOLUTION.md](SOLUTION.md) for what was broken, why the deduplication works
+the way it does, and what would change at 10,000 webhooks/second.
 
 `make reset` tears everything down, wipes the volumes, and starts fresh.
 
