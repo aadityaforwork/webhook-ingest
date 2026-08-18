@@ -1,4 +1,4 @@
-.PHONY: up down reset test logs
+.PHONY: up down reset test test-race logs
 
 up:
 	docker compose up -d --build
@@ -11,6 +11,9 @@ reset:
 
 test:
 	go test ./...
+
+test-race:
+	docker compose run --rm tester
 
 logs:
 	docker compose logs -f app

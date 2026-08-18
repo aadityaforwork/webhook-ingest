@@ -25,6 +25,26 @@ services:
       timeout: 3s
       retries: 15
 
+  # Runs the suite with the race detector inside the compose network, so it
+  # works without a local Go toolchain or a C compiler on the host.
+  # Started only by `docker compose run --rm tester`, never by `up`.
+  tester:
+    image: golang:1.25
+    profiles: ["test"]
+    working_dir: /src
+    volumes:
+      - .:/src
+      - gomodcache:/go/pkg/mod
+    environment:
+      DATABASE_URL: "postgres://webhook:webhook@postgres:5432/webhook?sslmode=disable"
+      REDIS_ADDR: "redis:6379"
+    command: ["go", "test", "-race", "./..."]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
   app:
     build:
       context: .
@@ -41,3 +61,6 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+
+volumes:
+  gomodcache:
