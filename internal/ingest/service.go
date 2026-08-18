@@ -57,6 +57,30 @@ func New(s *store.Store, c *stats.Cache, rdb *redis.Client, log *slog.Logger) *S
 	}
 }
 
+// WarmStats loads the durable aggregates into the in-memory cache.
+//
+// The cache is process memory and starts empty, while account_stats holds the
+// real totals, so without this a restarted process serves zeros for every
+// account that has not called since it came up.
+func (s *Service) WarmStats(ctx context.Context) error {
+	durable, err := s.store.AllAccountStats(ctx)
+	if err != nil {
+		return err
+	}
+
+	seed := make(map[string]stats.AccountStats, len(durable))
+	for accountID, st := range durable {
+		seed[accountID] = stats.AccountStats{
+			CallCount:        st.CallCount,
+			TotalDurationSec: st.TotalDurationSec,
+		}
+	}
+	s.cache.Seed(seed)
+
+	s.log.Info("warmed stats cache", "accounts", len(seed))
+	return nil
+}
+
 // Stats returns the cached totals for an account.
 func (s *Service) Stats(accountID string) stats.AccountStats {
 	return s.cache.Get(accountID)

@@ -40,6 +40,14 @@ func main() {
 	defer func() { _ = rdb.Close() }()
 
 	svc := ingest.New(st, stats.NewCache(), rdb, log)
+
+	// Serving before the cache is loaded would report zeros for every account
+	// that has not called since this process started.
+	if err := svc.WarmStats(ctx); err != nil {
+		log.Error("warm stats cache", "err", err)
+		os.Exit(1)
+	}
+
 	srv := &http.Server{Addr: cfg.HTTPAddr, Handler: httpapi.NewRouter(svc, log)}
 
 	go func() {

@@ -35,6 +35,20 @@ func (c *Cache) Get(accountID string) AccountStats {
 	return *s
 }
 
+// Seed replaces the cache contents with totals loaded from the durable copy.
+// It is meant for process start, before the first request is served.
+func (c *Cache) Seed(totals map[string]AccountStats) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	m := make(map[string]*AccountStats, len(totals))
+	for accountID, t := range totals {
+		loaded := t
+		m[accountID] = &loaded
+	}
+	c.m = m
+}
+
 // Record folds one completed call into an account's running totals.
 func (c *Cache) Record(accountID string, durationSec int) {
 	c.mu.Lock()
