@@ -21,6 +21,10 @@ const recordingWork = 50 * time.Millisecond
 // recordingTimeout bounds one detached recording job.
 const recordingTimeout = 30 * time.Second
 
+// maxConcurrentRecordings bounds how many recording jobs run at once, so a
+// burst of deliveries cannot exhaust the database pool.
+const maxConcurrentRecordings = 64
+
 // ErrShuttingDown is returned once Shutdown has started. Callers should turn
 // it into a non-2xx response so the provider redelivers to the next process.
 var ErrShuttingDown = errors.New("ingest: service is shutting down")
@@ -37,11 +41,20 @@ type Service struct {
 	mu     sync.Mutex
 	closed bool
 	work   sync.WaitGroup
+
+	// slots is a counting semaphore over in-progress recording jobs.
+	slots chan struct{}
 }
 
 // New builds a Service.
 func New(s *store.Store, c *stats.Cache, rdb *redis.Client, log *slog.Logger) *Service {
-	return &Service{store: s, cache: c, rdb: rdb, log: log}
+	return &Service{
+		store: s,
+		cache: c,
+		rdb:   rdb,
+		log:   log,
+		slots: make(chan struct{}, maxConcurrentRecordings),
+	}
 }
 
 // Stats returns the cached totals for an account.
@@ -115,6 +128,16 @@ func (s *Service) startRecordingWork(ctx context.Context, rec store.Event) {
 	go func() {
 		defer s.work.Done()
 		defer cancel()
+
+		select {
+		case s.slots <- struct{}{}:
+			defer func() { <-s.slots }()
+		case <-workCtx.Done():
+			s.log.Error("recording work gave up waiting for a slot",
+				"event_id", rec.EventID, "call_id", rec.CallID, "err", workCtx.Err())
+			return
+		}
+
 		if err := s.processRecording(workCtx, rec); err != nil {
 			s.log.Error("process recording",
 				"event_id", rec.EventID, "call_id", rec.CallID, "err", err)
