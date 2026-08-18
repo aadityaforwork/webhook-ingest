@@ -58,6 +58,11 @@ func main() {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
-		log.Error("shutdown", "err", err)
+		log.Error("shutdown http server", "err", err)
+	}
+	// The HTTP server is drained but recording jobs outlive their handlers,
+	// so wait for those too before the process exits.
+	if err := svc.Shutdown(shutdownCtx); err != nil {
+		log.Error("drain in-flight work", "err", err)
 	}
 }

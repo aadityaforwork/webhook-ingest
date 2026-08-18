@@ -3,6 +3,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 
@@ -27,8 +28,14 @@ func (h *Handler) postCallWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.svc.Ingest(r.Context(), evt); err != nil {
+		// The provider retries any non-2xx, which is what we want in both
+		// cases: a 503 while draining lands on the next process.
+		code, msg := http.StatusInternalServerError, "ingest failed"
+		if errors.Is(err, ingest.ErrShuttingDown) {
+			code, msg = http.StatusServiceUnavailable, "shutting down"
+		}
 		h.log.Error("ingest failed", "event_id", evt.EventID, "err", err)
-		writeError(w, http.StatusInternalServerError, "ingest failed")
+		writeError(w, code, msg)
 		return
 	}
 
